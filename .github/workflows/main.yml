@@ -1,120 +1,172 @@
-name: One Typo Away - Million-Dollar Mistakes & Loopholes - Daily 3D Shorts (Groq + Cloudflare)
+name: Generate Claywood Voiceover
 
 on:
-  schedule:
-    - cron: '30 8 * * *'   # 2:00 PM IST (UTC+5:30); use '0 14 * * *' for 2:00 PM UTC
   workflow_dispatch:
     inputs:
-      custom_topic_1:
-        description: 'Optional topic override for video1.mp4'
-        required: false
+      episode_name:
+        description: "Episode file name (e.g. ep01-grandpa-remote)"
+        required: true
+        default: "ep01-grandpa-remote"
         type: string
-      custom_topic_2:
-        description: 'Optional topic override for video2.mp4'
-        required: false
+      voice:
+        description: "Voice actor"
+        required: true
+        default: "en-US-AndrewMultilingualNeural"
+        type: choice
+        options:
+          - en-US-AndrewMultilingualNeural
+          - en-US-GuyNeural
+          - en-US-BrianMultilingualNeural
+          - en-US-EmmaMultilingualNeural
+          - en-IN-PrabhatNeural
+      script:
+        description: "Script with emotion tags: [panicked] [excited] [amazed] [smug] [thoughtful] [sad] [whisper] [angry] [deadpan] [happy] [neutral] [pause]"
+        required: true
         type: string
-      dry_run_skip_release:
-        description: 'Run full render and upload workflow artifacts without creating a public Release'
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   contents: write
 
-concurrency:
-  group: daily-3d-shorts-factory
-  cancel-in-progress: false
-
 jobs:
-  factory:
+  build-voiceover:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Python
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
-      - name: Export run date
-        run: echo "RUN_DATE=$(date -u +'%Y-%m-%d')" >> "$GITHUB_ENV"
-
-      - name: Install system packages (ffmpeg, fonts, headless WebGL libs)
+      - name: Install Edge-TTS & FFmpeg
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-dejavu-core fonts-liberation libgl1 libegl1 libgles2 libnss3 libatk1.0-0 \
-            libatk-bridge2.0-0 libcups2 libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1
-          sudo apt-get install -y libasound2t64 || sudo apt-get install -y libasound2
+          pip install -q edge-tts
+          command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
 
-      - name: Install Python dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install requests pillow numpy scipy playwright pydantic edge-tts
-
-      - name: Install Playwright Chromium
-        run: |
-          playwright install chromium
-          playwright install-deps chromium
-
-      - name: Generate videos and SEO
+      - name: Generate Emotional Voiceover MP3
         env:
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-          GROQ_MODEL_CHAIN: 'openai/gpt-oss-120b,llama-3.3-70b-versatile,qwen/qwen3-32b,llama-3.1-8b-instant'
-          CF_IMAGE_MODEL: '@cf/black-forest-labs/flux-2-klein-4b'
-          CF_IMAGE_STEPS: '6'
-          CUSTOM_TOPIC_1: ${{ github.event.inputs.custom_topic_1 || '' }}
-          CUSTOM_TOPIC_2: ${{ github.event.inputs.custom_topic_2 || '' }}
-        run: python pipeline.py --count 2 --output-dir ./dist
-
-      - name: Verify output artifacts
+          EPISODE_NAME: ${{ github.event.inputs.episode_name }}
+          VOICE_NAME: ${{ github.event.inputs.voice }}
+          SCRIPT_TEXT: ${{ github.event.inputs.script }}
         run: |
-          set -euo pipefail
-          for v in video1.mp4 video2.mp4; do
-            test -s "./dist/$v"
-            size=$(stat -c%s "./dist/$v")
-            test "$size" -gt 1048576 || { echo "$v too small ($size bytes)"; exit 1; }
-          done
-          for s in seo1.txt seo2.txt; do
-            test -s "./dist/$s"
-            for k in TITLE DESCRIPTION TAGS; do
-              grep -q "$k" "./dist/$s" || { echo "$s missing $k"; exit 1; }
-            done
-          done
-          test -s ./dist/release_summary.md
-          ls -l ./dist
+          cat << 'EOF' > generate_voice.py
+          import asyncio
+          import os
+          import re
+          import subprocess
+          import edge_tts
 
-      - name: Publish daily GitHub Release
-        if: ${{ github.event.inputs.dry_run_skip_release != 'true' }}
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: daily-shorts-${{ env.RUN_DATE }}-r${{ github.run_number }}
-          name: One Typo Away - ${{ env.RUN_DATE }} (2 Shorts + SEO)
-          body_path: ./dist/release_summary.md
-          files: |
-            ./dist/video1.mp4
-            ./dist/video2.mp4
-            ./dist/seo1.txt
-            ./dist/seo2.txt
+          # Pre-installed Emotion Engine (rate, pitch, volume, optional ffmpeg audio filter)
+          EMOTIONS = {
+              "neutral":    {"rate": "+4%",  "pitch": "+0Hz",  "volume": "+0%",   "fx": None},
+              "panicked":   {"rate": "+20%", "pitch": "+10Hz", "volume": "+12%",  "fx": None},
+              "excited":    {"rate": "+16%", "pitch": "+8Hz",  "volume": "+10%",  "fx": None},
+              "amazed":     {"rate": "+10%", "pitch": "+6Hz",  "volume": "+6%",   "fx": None},
+              "smug":       {"rate": "+2%",  "pitch": "-2Hz",  "volume": "+4%",   "fx": None},
+              "happy":      {"rate": "+12%", "pitch": "+7Hz",  "volume": "+8%",   "fx": None},
+              "thoughtful": {"rate": "-8%",  "pitch": "-3Hz",  "volume": "-4%",   "fx": None},
+              "sad":        {"rate": "-14%", "pitch": "-7Hz",  "volume": "-8%",   "fx": None},
+              "whisper":    {"rate": "-4%",  "pitch": "-2Hz",  "volume": "-15%",  "fx": "highpass=f=350,lowpass=f=3200,volume=0.80"},
+              "angry":      {"rate": "+18%", "pitch": "+4Hz",  "volume": "+18%",  "fx": "acompressor=threshold=-16dB:ratio=4"},
+              "deadpan":    {"rate": "-6%",  "pitch": "-6Hz",  "volume": "+0%",   "fx": None},
+          }
 
-      - name: Upload backup artifact
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: shorts-${{ env.RUN_DATE }}-r${{ github.run_number }}
-          path: |
-            ./dist/video1.mp4
-            ./dist/video2.mp4
-            ./dist/seo1.txt
-            ./dist/seo2.txt
-            ./dist/release_summary.md
-          retention-days: 7
-          if-no-files-found: warn
-          
+          def make_silence(path, seconds):
+              subprocess.run(
+                  ["ffmpeg", "-y", "-loglevel", "error",
+                   "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
+                   "-t", str(seconds), "-c:a", "pcm_s16le", path],
+                  check=True
+              )
+
+          async def main():
+              ep_raw = os.environ["EPISODE_NAME"].strip()
+              ep_slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", ep_raw).strip("-") or "voiceover"
+              voice = os.environ["VOICE_NAME"].strip()
+              script = os.environ["SCRIPT_TEXT"].strip()
+
+              os.makedirs("work", exist_ok=True)
+              tokens = re.split(r"(\[[a-zA-Z0-9_-]+\])", script)
+
+              current_emotion = "neutral"
+              wav_files = []
+              idx = 0
+
+              for tok in tokens:
+                  tok = tok.strip()
+                  if not tok:
+                      continue
+                  if tok.startswith("[") and tok.endswith("]"):
+                      tag = tok[1:-1].lower().strip()
+                      if tag == "pause":
+                          sil = f"work/seg_{idx:03d}_pause.wav"
+                          make_silence(sil, 0.32)
+                          wav_files.append(sil)
+                          idx += 1
+                      elif tag in EMOTIONS:
+                          current_emotion = tag
+                      continue
+
+                  cfg = EMOTIONS[current_emotion]
+                  print(f"[{current_emotion.upper()}] {tok}")
+                  raw_mp3 = f"work/seg_{idx:03d}.mp3"
+                  norm_wav = f"work/seg_{idx:03d}.wav"
+
+                  comm = edge_tts.Communicate(
+                      text=tok,
+                      voice=voice,
+                      rate=cfg["rate"],
+                      pitch=cfg["pitch"],
+                      volume=cfg["volume"],
+                  )
+                  await comm.save(raw_mp3)
+
+                  cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", raw_mp3]
+                  if cfg["fx"]:
+                      cmd += ["-af", cfg["fx"]]
+                  cmd += ["-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", norm_wav]
+                  subprocess.run(cmd, check=True)
+                  wav_files.append(norm_wav)
+
+                  gap = f"work/seg_{idx:03d}_gap.wav"
+                  make_silence(gap, 0.10)
+                  wav_files.append(gap)
+                  idx += 1
+
+              if not wav_files:
+                  raise RuntimeError("Script is empty!")
+
+              with open("work/concat.txt", "w") as f:
+                  for w in wav_files:
+                      f.write(f"file '{os.path.abspath(w)}'\n")
+
+              out_mp3 = f"{ep_slug}.mp3"
+              subprocess.run(
+                  ["ffmpeg", "-y", "-loglevel", "error",
+                   "-f", "concat", "-safe", "0", "-i", "work/concat.txt",
+                   "-af", "loudnorm=I=-16:TP=-1.5:LRA=11",
+                   "-c:a", "libmp3lame", "-b:a", "192k", out_mp3],
+                  check=True
+              )
+
+              with open(os.environ["GITHUB_OUTPUT"], "a") as gh_out:
+                  gh_out.write(f"mp3_file={out_mp3}\n")
+                  gh_out.write(f"ep_slug={ep_slug}\n")
+
+              print(f"Created: {out_mp3}")
+
+          asyncio.run(main())
+          EOF
+
+          python generate_voice.py
+        id: tts
+
+      - name: Publish Voiceover to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MP3_FILE: ${{ steps.tts.outputs.mp3_file }}
+          EP_SLUG: ${{ steps.tts.outputs.ep_slug }}
+          VOICE_NAME: ${{ github.event.inputs.voice }}
+        run: |
+          TAG="${EP_SLUG}-$(date +%Y%m%d-%H%M%S)"
+          gh release create "$TAG" "$MP3_FILE" \
+            --title "Voiceover: ${EP_SLUG}" \
+            --notes "Generated automatically using voice **${VOICE_NAME}** with pre-installed emotion tags."
