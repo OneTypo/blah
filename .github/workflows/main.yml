@@ -1,15 +1,10 @@
-name: Qwen3-TTS 1.7B Studio Voiceover (8x Parallel)
+name: Qwen3-TTS 1.7B Voiceover
 
 on:
   workflow_dispatch:
     inputs:
-      episode_name:
-        description: "Episode file name (e.g. ep01-shadow-5sec)"
-        required: true
-        default: "ep01-shadow-5sec"
-        type: string
       speaker:
-        description: "Built-in Qwen3-TTS speaker voice"
+        description: "Built-in Qwen3-TTS narrator voice"
         required: true
         default: "Ryan"
         type: choice
@@ -20,7 +15,7 @@ on:
           - Serena
           - Uncle_Fu
       default_emotion:
-        description: "Default acting tone when no [tag] is set"
+        description: "Default emotion when no [tag] is set"
         required: true
         default: "deadpan"
         type: choice
@@ -33,7 +28,7 @@ on:
           - excited
           - whisper
       script_text:
-        description: "Paste full narration script (with or without [emotion] tags)"
+        description: "Paste full script with [emotion] tags"
         required: true
         type: string
 
@@ -41,13 +36,9 @@ permissions:
   contents: read
 
 jobs:
-  generate:
+  generate-voiceover:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: true
-      matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    timeout-minutes: 180
 
     steps:
       - name: Set up Python 3.11
@@ -63,19 +54,20 @@ jobs:
           pip install --no-cache-dir torch torchaudio --index-url https://download.pytorch.org/whl/cpu
           pip install --no-cache-dir qwen-tts soundfile
 
-      - name: Render shard ${{ matrix.shard }} of 8
+      - name: Generate mastered Qwen3-TTS voiceover
+        id: tts
         env:
-          SHARD_INDEX: ${{ matrix.shard }}
-          NUM_SHARDS: 8
+          RUN_NUM: ${{ github.run_number }}
           SPEAKER: ${{ inputs.speaker }}
           DEFAULT_EMOTION: ${{ inputs.default_emotion }}
           SCRIPT_TEXT: ${{ inputs.script_text }}
+          OMP_NUM_THREADS: 4
+          MKL_NUM_THREADS: 4
         run: |
           python - << 'EOF'
           import os
           import re
           import gc
-          import math
           import subprocess
           import torch
           import soundfile as sf
@@ -83,7 +75,6 @@ jobs:
 
           torch.set_num_threads(os.cpu_count() or 4)
 
-          # Native plain-English acting instructions for Qwen3-TTS 1.7B-CustomVoice
           EMOTION_INSTRUCTS = {
               "neutral":    "Speak in a clear, natural, steady storytelling narrator voice.",
               "deadpan":    "Speak in a calm, flat, deadpan, matter-of-fact narrator voice with steady pacing.",
@@ -109,7 +100,7 @@ jobs:
                   check=True,
               )
 
-          def split_into_chunks(text, max_chars=240):
+          def split_into_chunks(text, max_chars=300):
               out = []
               paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
               for p_i, para in enumerate(paragraphs):
@@ -147,8 +138,7 @@ jobs:
                       out.append(("para_pause", 0.45))
               return out
 
-          shard_idx = int(os.environ["SHARD_INDEX"])
-          num_shards = int(os.environ["NUM_SHARDS"])
+          run_num = os.environ.get("RUN_NUM", "1").strip()
           speaker = os.environ.get("SPEAKER", "Ryan").strip()
           default_emo = os.environ.get("DEFAULT_EMOTION", "deadpan").strip().lower()
           if default_emo not in EMOTION_INSTRUCTS:
@@ -170,56 +160,44 @@ jobs:
                   elif tag in EMOTION_INSTRUCTS:
                       current_emo = tag
                   continue
-              for kind, val in split_into_chunks(tok, max_chars=240):
+              for kind, val in split_into_chunks(tok, max_chars=300):
                   plan.append((kind, val, current_emo))
 
-          if not plan:
+          text_total = sum(1 for item in plan if item[0] == "text")
+          if text_total == 0:
               raise RuntimeError("Script is empty!")
 
-          # Balanced contiguous slice for this shard
-          total = len(plan)
-          start = (total * shard_idx) // num_shards
-          end = (total * (shard_idx + 1)) // num_shards
-          my_items = plan[start:end]
-
-          os.makedirs("work", exist_ok=True)
-          out_wav = f"shard_{shard_idx}.wav"
-
-          if not my_items:
-              print(f"Shard {shard_idx}: no items assigned, writing tiny silence.", flush=True)
-              make_silence(out_wav, 0.05, sr=24000)
-              raise SystemExit(0)
-
-          print(f"Shard {shard_idx}: loading Qwen3-TTS-12Hz-1.7B-CustomVoice on CPU...", flush=True)
+          print("Loading Qwen3-TTS-12Hz-1.7B-CustomVoice on CPU...", flush=True)
           model = Qwen3TTSModel.from_pretrained(
               "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
               device_map="cpu",
               dtype=torch.float32,
           )
 
-          # Verify speaker name safely
           try:
               supported = model.get_supported_speakers()
               if supported and speaker not in supported:
-                  print(f"Speaker '{speaker}' not in {supported}, falling back to '{supported[0]}'", flush=True)
+                  print(f"Speaker '{speaker}' not found; using '{supported[0]}'", flush=True)
                   speaker = supported[0]
           except Exception:
               pass
 
+          os.makedirs("work", exist_ok=True)
           wav_files = []
-          text_total = sum(1 for item in my_items if item[0] == "text")
+          idx = 0
           done = 0
 
-          for i, (kind, val, emo) in enumerate(my_items):
+          for kind, val, emo in plan:
               if kind in ("pause", "para_pause"):
-                  sil = f"work/seg_{i:04d}_{kind}.wav"
+                  sil = f"work/seg_{idx:04d}_{kind}.wav"
                   make_silence(sil, val, sr=24000)
                   wav_files.append(sil)
+                  idx += 1
                   continue
 
               done += 1
               instruct = EMOTION_INSTRUCTS[emo]
-              print(f"[Shard {shard_idx}] [{done}/{text_total}] [{emo.upper()}] {val}", flush=True)
+              print(f"[{done}/{text_total}] [{emo.upper()}] {val}", flush=True)
 
               with torch.no_grad():
                   wavs, sr = model.generate_custom_voice(
@@ -229,13 +207,12 @@ jobs:
                       instruct=instruct,
                   )
 
-              raw_wav = f"work/seg_{i:04d}_raw.wav"
-              clean_wav = f"work/seg_{i:04d}_clean.wav"
+              raw_wav = f"work/seg_{idx:04d}_raw.wav"
+              clean_wav = f"work/seg_{idx:04d}_clean.wav"
               sf.write(raw_wav, wavs[0], sr)
               del wavs
               gc.collect()
 
-              # Trim dead edges and normalize to 24kHz mono PCM for seamless stitching
               subprocess.run(
                   [
                       "ffmpeg", "-y", "-loglevel", "error", "-i", raw_wav,
@@ -254,76 +231,36 @@ jobs:
 
               wav_files.append(clean_wav)
 
-              gap = f"work/seg_{i:04d}_gap.wav"
+              gap = f"work/seg_{idx:04d}_gap.wav"
               make_silence(gap, 0.11, sr=24000)
               wav_files.append(gap)
+              idx += 1
 
           with open("work/concat.txt", "w") as f:
               for w in wav_files:
                   safe = os.path.abspath(w).replace("'", "'\\''")
                   f.write(f"file '{safe}'\n")
 
+          out_mp3 = f"voiceover-{run_num}.mp3"
           subprocess.run(
               [
                   "ffmpeg", "-y", "-loglevel", "error",
                   "-f", "concat", "-safe", "0", "-i", "work/concat.txt",
-                  "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", out_wav,
+                  "-af", "highpass=f=85,equalizer=f=3200:t=q:w=1.2:g=2.5,equalizer=f=10000:t=q:w=1.0:g=2.0,acompressor=threshold=-18dB:ratio=3:attack=5:release=60,loudnorm=I=-14:TP=-1.0:LRA=9",
+                  "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "256k", out_mp3,
               ],
               check=True,
           )
-          print(f"Shard {shard_idx} finished -> {out_wav}", flush=True)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as gh_out:
+              gh_out.write(f"mp3_file={out_mp3}\n")
+
+          print(f"\nMastered voiceover ready: {out_mp3}", flush=True)
           EOF
 
-      - name: Upload shard audio
+      - name: Upload Voiceover MP3
         uses: actions/upload-artifact@v4
         with:
-          name: shard-${{ matrix.shard }}
-          path: shard_${{ matrix.shard }}.wav
-          retention-days: 1
-
-  merge:
-    needs: generate
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-
-    steps:
-      - name: Download all 8 shards
-        uses: actions/download-artifact@v4
-        with:
-          pattern: shard-*
-          merge-multiple: true
-          path: shards
-
-      - name: Stitch & master final MP3
-        id: master
-        env:
-          EPISODE_NAME: ${{ inputs.episode_name }}
-        run: |
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
-          fi
-
-          EP_SLUG=$(echo "$EPISODE_NAME" | sed -E 's/[^a-zA-Z0-9._-]+/-/g; s/^-+|-+$//g')
-          EP_SLUG=${EP_SLUG:-voiceover}
-          OUT_MP3="${EP_SLUG}.mp3"
-
-          rm -f concat_all.txt
-          for i in 0 1 2 3 4 5 6 7; do
-            echo "file '$(pwd)/shards/shard_${i}.wav'" >> concat_all.txt
-          done
-
-          ffmpeg -y -loglevel error \
-            -f concat -safe 0 -i concat_all.txt \
-            -af "highpass=f=85,equalizer=f=3200:t=q:w=1.2:g=2.5,equalizer=f=10000:t=q:w=1.0:g=2.0,acompressor=threshold=-18dB:ratio=3:attack=5:release=60,loudnorm=I=-14:TP=-1.0:LRA=9" \
-            -ar 44100 -c:a libmp3lame -b:a 256k "$OUT_MP3"
-
-          echo "mp3_file=$OUT_MP3" >> "$GITHUB_OUTPUT"
-          echo "ep_slug=$EP_SLUG" >> "$GITHUB_OUTPUT"
-          echo "Mastered voiceover ready: $OUT_MP3"
-
-      - name: Upload final voiceover MP3
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.master.outputs.ep_slug }}-voiceover
-          path: ${{ steps.master.outputs.mp3_file }}
+          name: voiceover-${{ github.run_number }}
+          path: ${{ steps.tts.outputs.mp3_file }}
           retention-days: 7
