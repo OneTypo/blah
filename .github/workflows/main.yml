@@ -1,75 +1,80 @@
-name: Generate Crispy Chatterbox Voiceover
+name: Chatterbox Studio Voiceover
 
 on:
   workflow_dispatch:
     inputs:
       episode_name:
-        description: "Episode name (e.g. ep01-grandpa-remote)"
+        description: "Episode file name (e.g. ep01-shadow-5sec)"
         required: true
-        default: "ep01-grandpa-remote"
+        default: "ep01-shadow-5sec"
         type: string
-      pitch_semitones:
-        description: "Voice pitch tweak (0 = normal, 1.5 = cartoon kid Milo, -1.5 = deeper)"
+      default_emotion:
+        description: "Default voice tone (used when no [tag] is in script)"
         required: true
+        default: "deadpan"
+        type: choice
+        options:
+          - deadpan
+          - neutral
+          - thoughtful
+          - dramatic
+          - panicked
+          - excited
+          - whisper
+      pitch_semitones:
+        description: "Pitch shift in semitones (keep 0 for natural voice)"
+        required: false
         default: "0"
         type: string
-      script:
-        description: "Script with emotion tags: [panicked] [excited] [amazed] [smug] [happy] [thoughtful] [sad] [whisper] [angry] [deadpan] [dramatic] [neutral] [pause]"
+      script_text:
+        description: "Paste full narration script here"
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  chatterbox-voiceover:
+  generate-voiceover:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 180
+
     steps:
-      - name: Checkout repo (for optional ref_voice.wav)
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Python 3.11
+      - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Cache HuggingFace Model Weights
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/huggingface
-          key: chatterbox-hf-cache-v1
-
-      - name: Install CPU PyTorch, Chatterbox TTS & FFmpeg
+      - name: Install dependencies
         run: |
-          command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
-          pip install --upgrade pip -q
-          pip install -q "numpy==1.25.2"
-          pip install -q torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cpu
-          pip install -q chatterbox-tts --no-deps
-          pip install -q librosa==0.11.0 resemble-perth==1.0.1 s3tokenizer conformer==0.3.2 \
-            transformers==4.46.3 diffusers==0.29.0 safetensors==0.5.3 spacy-pkuseg \
-            pykakasi==2.3.0 pyloudnorm omegaconf huggingface_hub
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg
+          fi
+          python -m pip install --upgrade pip setuptools wheel
+          pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu chatterbox-tts
 
-      - name: Generate Studio-Crisp Emotional Voiceover
+      - name: Generate mastered voiceover
+        id: tts
         env:
-          EPISODE_NAME: ${{ github.event.inputs.episode_name }}
-          PITCH_SEMITONES: ${{ github.event.inputs.pitch_semitones }}
-          SCRIPT_TEXT: ${{ github.event.inputs.script }}
+          EPISODE_NAME: ${{ inputs.episode_name }}
+          DEFAULT_EMOTION: ${{ inputs.default_emotion }}
+          PITCH_SEMITONES: ${{ inputs.pitch_semitones }}
+          SCRIPT_TEXT: ${{ inputs.script_text }}
         run: |
-          cat << 'EOF' > run_chatterbox.py
+          python - << 'EOF'
           import os
           import re
-          import math
+          import gc
           import subprocess
           import torch
           import torchaudio as ta
           from chatterbox.tts import ChatterboxTTS
 
-          # Maximize CPU threads for faster generation
           torch.set_num_threads(os.cpu_count() or 4)
 
-          # 12 Pre-installed Neural Emotion Presets
           EMOTIONS = {
               "neutral":    {"exag": 0.50, "cfg": 0.50, "temp": 0.75, "speed": 1.03, "fx": None},
               "panicked":   {"exag": 0.95, "cfg": 0.28, "temp": 0.90, "speed": 1.10, "fx": None},
@@ -87,49 +92,110 @@ jobs:
 
           def make_silence(path, seconds, sr=24000):
               subprocess.run(
-                  ["ffmpeg", "-y", "-loglevel", "error",
-                   "-f", "lavfi", "-i", f"anullsrc=r={sr}:cl=mono",
-                   "-t", str(seconds), "-c:a", "pcm_s16le", path],
-                  check=True
+                  [
+                      "ffmpeg", "-y", "-loglevel", "error",
+                      "-f", "lavfi", "-i", f"anullsrc=r={sr}:cl=mono",
+                      "-t", str(seconds), "-c:a", "pcm_s16le", path,
+                  ],
+                  check=True,
               )
+
+          def split_into_chunks(text, max_chars=240):
+              """Split long text into safe sentence chunks with paragraph pause markers."""
+              out = []
+              paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+              for p_i, para in enumerate(paragraphs):
+                  para = re.sub(r"\s+", " ", para)
+                  sentences = re.split(r"(?<=[.!?])\s+", para)
+                  buf = ""
+                  for sent in sentences:
+                      sent = sent.strip()
+                      if not sent:
+                          continue
+                      if len(sent) > max_chars:
+                          if buf:
+                              out.append(("text", buf))
+                              buf = ""
+                          words = sent.split(" ")
+                          sub = ""
+                          for w in words:
+                              cand = f"{sub} {w}".strip()
+                              if len(cand) <= max_chars:
+                                  sub = cand
+                              else:
+                                  if sub:
+                                      out.append(("text", sub))
+                                  sub = w
+                          if sub:
+                              out.append(("text", sub))
+                      elif len(f"{buf} {sent}".strip()) <= max_chars:
+                          buf = f"{buf} {sent}".strip()
+                      else:
+                          if buf:
+                              out.append(("text", buf))
+                          buf = sent
+                  if buf:
+                      out.append(("text", buf))
+                  if p_i < len(paragraphs) - 1:
+                      out.append(("para_pause", 0.45))
+              return out
 
           ep_raw = os.environ["EPISODE_NAME"].strip()
           ep_slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", ep_raw).strip("-") or "voiceover"
           pitch_st = float(os.environ.get("PITCH_SEMITONES", "0") or "0")
+          default_emotion = os.environ.get("DEFAULT_EMOTION", "deadpan").strip().lower()
+          if default_emotion not in EMOTIONS:
+              default_emotion = "deadpan"
           script = os.environ["SCRIPT_TEXT"].strip()
 
           ref_voice = "ref_voice.wav" if os.path.exists("ref_voice.wav") else None
           if ref_voice:
-              print("Detected ref_voice.wav — using voice cloning!")
+              print("Detected ref_voice.wav — using voice cloning!", flush=True)
 
-          print("Loading Chatterbox TTS model on CPU...")
+          print("Loading Chatterbox TTS model on CPU...", flush=True)
           model = ChatterboxTTS.from_pretrained(device="cpu")
           sr = model.sr
 
           os.makedirs("work", exist_ok=True)
           tokens = re.split(r"(\[[a-zA-Z0-9_-]+\])", script)
 
-          current_emotion = "neutral"
-          wav_files = []
-          idx = 0
-
+          current_emotion = default_emotion
+          plan = []
           for tok in tokens:
-              tok = tok.strip()
-              if not tok:
+              if not tok or not tok.strip():
                   continue
-              if tok.startswith("[") and tok.endswith("]"):
-                  tag = tok[1:-1].lower().strip()
+              stripped = tok.strip()
+              if stripped.startswith("[") and stripped.endswith("]"):
+                  tag = stripped[1:-1].lower().strip()
                   if tag == "pause":
-                      sil = f"work/seg_{idx:03d}_pause.wav"
-                      make_silence(sil, 0.30, sr=sr)
-                      wav_files.append(sil)
-                      idx += 1
+                      plan.append(("pause", 0.35, current_emotion))
                   elif tag in EMOTIONS:
                       current_emotion = tag
                   continue
+              for kind, val in split_into_chunks(tok, max_chars=240):
+                  plan.append((kind, val, current_emotion))
 
-              cfg = EMOTIONS[current_emotion]
-              print(f"[{current_emotion.upper()}] {tok}", flush=True)
+          text_total = sum(1 for item in plan if item[0] == "text")
+          if text_total == 0:
+              raise RuntimeError("Script is empty!")
+
+          print(f"Prepared {text_total} safe chunks (default tone: {default_emotion}).", flush=True)
+
+          wav_files = []
+          idx = 0
+          done = 0
+
+          for kind, val, emo in plan:
+              if kind in ("pause", "para_pause"):
+                  sil = f"work/seg_{idx:04d}_{kind}.wav"
+                  make_silence(sil, val, sr=sr)
+                  wav_files.append(sil)
+                  idx += 1
+                  continue
+
+              done += 1
+              cfg = EMOTIONS[emo]
+              print(f"[{done}/{text_total}] [{emo.upper()}] {val}", flush=True)
 
               gen_kwargs = {
                   "exaggeration": cfg["exag"],
@@ -139,12 +205,15 @@ jobs:
               if ref_voice:
                   gen_kwargs["audio_prompt_path"] = ref_voice
 
-              wav = model.generate(tok, **gen_kwargs)
-              raw_wav = f"work/seg_{idx:03d}_raw.wav"
-              clean_wav = f"work/seg_{idx:03d}_clean.wav"
-              ta.save(raw_wav, wav.cpu(), sr)
+              with torch.no_grad():
+                  wav = model.generate(val, **gen_kwargs)
 
-              # Trim dead silence + apply speed + optional whisper EQ
+              raw_wav = f"work/seg_{idx:04d}_raw.wav"
+              clean_wav = f"work/seg_{idx:04d}_clean.wav"
+              ta.save(raw_wav, wav.cpu(), sr)
+              del wav
+              gc.collect()
+
               filters = [
                   "silenceremove=start_periods=1:start_silence=0.04:start_threshold=-42dB",
                   "areverse",
@@ -157,26 +226,30 @@ jobs:
                   filters.append(cfg["fx"])
 
               subprocess.run(
-                  ["ffmpeg", "-y", "-loglevel", "error", "-i", raw_wav,
-                   "-af", ",".join(filters),
-                   "-ar", str(sr), "-ac", "1", "-c:a", "pcm_s16le", clean_wav],
-                  check=True
+                  [
+                      "ffmpeg", "-y", "-loglevel", "error", "-i", raw_wav,
+                      "-af", ",".join(filters),
+                      "-ar", str(sr), "-ac", "1", "-c:a", "pcm_s16le", clean_wav,
+                  ],
+                  check=True,
               )
+
+              # Fallback to raw if silenceremove stripped a very short line
+              if os.path.getsize(clean_wav) < 2048:
+                  clean_wav = raw_wav
+
               wav_files.append(clean_wav)
 
-              gap = f"work/seg_{idx:03d}_gap.wav"
+              gap = f"work/seg_{idx:04d}_gap.wav"
               make_silence(gap, 0.11, sr=sr)
               wav_files.append(gap)
               idx += 1
 
-          if not wav_files:
-              raise RuntimeError("Script is empty!")
-
           with open("work/concat.txt", "w") as f:
               for w in wav_files:
-                  f.write(f"file '{os.path.abspath(w)}'\n")
+                  safe_path = os.path.abspath(w).replace("'", "'\\''")
+                  f.write(f"file '{safe_path}'\n")
 
-          # Final Studio Mastering Chain (Crisp EQ + Compression + Optional Pitch + -14 LUFS)
           master_filters = []
           if abs(pitch_st) > 0.05:
               factor = 2 ** (pitch_st / 12.0)
@@ -194,31 +267,25 @@ jobs:
 
           out_mp3 = f"{ep_slug}.mp3"
           subprocess.run(
-              ["ffmpeg", "-y", "-loglevel", "error",
-               "-f", "concat", "-safe", "0", "-i", "work/concat.txt",
-               "-af", ",".join(master_filters),
-               "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "256k", out_mp3],
-              check=True
+              [
+                  "ffmpeg", "-y", "-loglevel", "error",
+                  "-f", "concat", "-safe", "0", "-i", "work/concat.txt",
+                  "-af", ",".join(master_filters),
+                  "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "256k", out_mp3,
+              ],
+              check=True,
           )
 
           with open(os.environ["GITHUB_OUTPUT"], "a") as gh_out:
               gh_out.write(f"mp3_file={out_mp3}\n")
               gh_out.write(f"ep_slug={ep_slug}\n")
 
-          print(f"\nMastered studio voiceover ready: {out_mp3}")
+          print(f"\nMastered studio voiceover ready: {out_mp3}", flush=True)
           EOF
 
-          python run_chatterbox.py
-        id: tts
-
-      - name: Publish Voiceover to GitHub Releases
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MP3_FILE: ${{ steps.tts.outputs.mp3_file }}
-          EP_SLUG: ${{ steps.tts.outputs.ep_slug }}
-          PITCH_SEMITONES: ${{ github.event.inputs.pitch_semitones }}
-        run: |
-          TAG="${EP_SLUG}-$(date +%Y%m%d-%H%M%S)"
-          gh release create "$TAG" "$MP3_FILE" \
-            --title "Chatterbox Voiceover: ${EP_SLUG}" \
-            --notes "Studio-mastered 256kbps MP3 generated with **Chatterbox TTS** (pitch tweak: \`${PITCH_SEMITONES}\` semitones)."
+      - name: Upload Voiceover MP3
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.tts.outputs.ep_slug }}-voiceover
+          path: ${{ steps.tts.outputs.mp3_file }}
+          retention-days: 7
