@@ -1,4 +1,4 @@
-name: Chatterbox Studio Voiceover
+name: Qwen3-TTS 1.7B Studio Voiceover (8x Parallel)
 
 on:
   workflow_dispatch:
@@ -8,8 +8,19 @@ on:
         required: true
         default: "ep01-shadow-5sec"
         type: string
+      speaker:
+        description: "Built-in Qwen3-TTS speaker voice"
+        required: true
+        default: "Ryan"
+        type: choice
+        options:
+          - Ryan
+          - Aiden
+          - Vivian
+          - Serena
+          - Uncle_Fu
       default_emotion:
-        description: "Default voice tone (used when no [tag] is in script)"
+        description: "Default acting tone when no [tag] is set"
         required: true
         default: "deadpan"
         type: choice
@@ -21,13 +32,8 @@ on:
           - panicked
           - excited
           - whisper
-      pitch_semitones:
-        description: "Pitch shift in semitones (keep 0 for natural voice)"
-        required: false
-        default: "0"
-        type: string
       script_text:
-        description: "Paste full narration script here"
+        description: "Paste full narration script (with or without [emotion] tags)"
         required: true
         type: string
 
@@ -35,14 +41,15 @@ permissions:
   contents: read
 
 jobs:
-  generate-voiceover:
+  generate:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 90
+    strategy:
+      fail-fast: true
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
@@ -50,44 +57,46 @@ jobs:
 
       - name: Install dependencies
         run: |
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y ffmpeg
-          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libsndfile1
           python -m pip install --upgrade pip setuptools wheel
-          pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu chatterbox-tts
+          pip install --no-cache-dir torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir qwen-tts soundfile
 
-      - name: Generate mastered voiceover
-        id: tts
+      - name: Render shard ${{ matrix.shard }} of 8
         env:
-          EPISODE_NAME: ${{ inputs.episode_name }}
+          SHARD_INDEX: ${{ matrix.shard }}
+          NUM_SHARDS: 8
+          SPEAKER: ${{ inputs.speaker }}
           DEFAULT_EMOTION: ${{ inputs.default_emotion }}
-          PITCH_SEMITONES: ${{ inputs.pitch_semitones }}
           SCRIPT_TEXT: ${{ inputs.script_text }}
         run: |
           python - << 'EOF'
           import os
           import re
           import gc
+          import math
           import subprocess
           import torch
-          import torchaudio as ta
-          from chatterbox.tts import ChatterboxTTS
+          import soundfile as sf
+          from qwen_tts import Qwen3TTSModel
 
           torch.set_num_threads(os.cpu_count() or 4)
 
-          EMOTIONS = {
-              "neutral":    {"exag": 0.50, "cfg": 0.50, "temp": 0.75, "speed": 1.03, "fx": None},
-              "panicked":   {"exag": 0.95, "cfg": 0.28, "temp": 0.90, "speed": 1.10, "fx": None},
-              "excited":    {"exag": 0.90, "cfg": 0.30, "temp": 0.88, "speed": 1.07, "fx": None},
-              "amazed":     {"exag": 0.82, "cfg": 0.35, "temp": 0.85, "speed": 1.04, "fx": None},
-              "smug":       {"exag": 0.72, "cfg": 0.42, "temp": 0.80, "speed": 1.01, "fx": None},
-              "happy":      {"exag": 0.80, "cfg": 0.36, "temp": 0.85, "speed": 1.05, "fx": None},
-              "thoughtful": {"exag": 0.30, "cfg": 0.70, "temp": 0.60, "speed": 0.95, "fx": None},
-              "sad":        {"exag": 0.25, "cfg": 0.75, "temp": 0.55, "speed": 0.92, "fx": None},
-              "whisper":    {"exag": 0.20, "cfg": 0.65, "temp": 0.58, "speed": 0.97, "fx": "highpass=f=350,lowpass=f=3400,volume=0.82"},
-              "angry":      {"exag": 0.98, "cfg": 0.24, "temp": 0.92, "speed": 1.08, "fx": None},
-              "deadpan":    {"exag": 0.14, "cfg": 0.78, "temp": 0.48, "speed": 0.96, "fx": None},
-              "dramatic":   {"exag": 0.92, "cfg": 0.38, "temp": 0.85, "speed": 0.95, "fx": None},
+          # Native plain-English acting instructions for Qwen3-TTS 1.7B-CustomVoice
+          EMOTION_INSTRUCTS = {
+              "neutral":    "Speak in a clear, natural, steady storytelling narrator voice.",
+              "deadpan":    "Speak in a calm, flat, deadpan, matter-of-fact narrator voice with steady pacing.",
+              "thoughtful": "Speak in a slow, quiet, reflective, thoughtful narrator tone.",
+              "whisper":    "Speak in a hushed, tense, low-volume whisper as if hiding in the dark.",
+              "panicked":   "Speak in a frightened, breathless, panicked tone, voice tense and urgent, speaking faster.",
+              "excited":    "Speak with bright, high-energy excitement and brisk pacing.",
+              "amazed":     "Speak with wide-eyed awe, wonder, and sudden amazement.",
+              "smug":       "Speak in a confident, slightly smug, self-satisfied narrator tone.",
+              "happy":      "Speak in a warm, light, upbeat and relieved tone.",
+              "sad":        "Speak in a low, heavy, somber and downcast tone.",
+              "angry":      "Speak in a sharp, intense, determined and angry tone.",
+              "dramatic":   "Speak in a deep, slow, suspenseful, cinematic narrator tone with heavy emphasis.",
           }
 
           def make_silence(path, seconds, sr=24000):
@@ -101,7 +110,6 @@ jobs:
               )
 
           def split_into_chunks(text, max_chars=240):
-              """Split long text into safe sentence chunks with paragraph pause markers."""
               out = []
               paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
               for p_i, para in enumerate(paragraphs):
@@ -116,9 +124,8 @@ jobs:
                           if buf:
                               out.append(("text", buf))
                               buf = ""
-                          words = sent.split(" ")
                           sub = ""
-                          for w in words:
+                          for w in sent.split(" "):
                               cand = f"{sub} {w}".strip()
                               if len(cand) <= max_chars:
                                   sub = cand
@@ -140,152 +147,183 @@ jobs:
                       out.append(("para_pause", 0.45))
               return out
 
-          ep_raw = os.environ["EPISODE_NAME"].strip()
-          ep_slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", ep_raw).strip("-") or "voiceover"
-          pitch_st = float(os.environ.get("PITCH_SEMITONES", "0") or "0")
-          default_emotion = os.environ.get("DEFAULT_EMOTION", "deadpan").strip().lower()
-          if default_emotion not in EMOTIONS:
-              default_emotion = "deadpan"
+          shard_idx = int(os.environ["SHARD_INDEX"])
+          num_shards = int(os.environ["NUM_SHARDS"])
+          speaker = os.environ.get("SPEAKER", "Ryan").strip()
+          default_emo = os.environ.get("DEFAULT_EMOTION", "deadpan").strip().lower()
+          if default_emo not in EMOTION_INSTRUCTS:
+              default_emo = "deadpan"
+
           script = os.environ["SCRIPT_TEXT"].strip()
-
-          ref_voice = "ref_voice.wav" if os.path.exists("ref_voice.wav") else None
-          if ref_voice:
-              print("Detected ref_voice.wav — using voice cloning!", flush=True)
-
-          print("Loading Chatterbox TTS model on CPU...", flush=True)
-          model = ChatterboxTTS.from_pretrained(device="cpu")
-          sr = model.sr
-
-          os.makedirs("work", exist_ok=True)
           tokens = re.split(r"(\[[a-zA-Z0-9_-]+\])", script)
 
-          current_emotion = default_emotion
+          current_emo = default_emo
           plan = []
           for tok in tokens:
               if not tok or not tok.strip():
                   continue
-              stripped = tok.strip()
-              if stripped.startswith("[") and stripped.endswith("]"):
-                  tag = stripped[1:-1].lower().strip()
+              s = tok.strip()
+              if s.startswith("[") and s.endswith("]"):
+                  tag = s[1:-1].lower().strip()
                   if tag == "pause":
-                      plan.append(("pause", 0.35, current_emotion))
-                  elif tag in EMOTIONS:
-                      current_emotion = tag
+                      plan.append(("pause", 0.35, current_emo))
+                  elif tag in EMOTION_INSTRUCTS:
+                      current_emo = tag
                   continue
               for kind, val in split_into_chunks(tok, max_chars=240):
-                  plan.append((kind, val, current_emotion))
+                  plan.append((kind, val, current_emo))
 
-          text_total = sum(1 for item in plan if item[0] == "text")
-          if text_total == 0:
+          if not plan:
               raise RuntimeError("Script is empty!")
 
-          print(f"Prepared {text_total} safe chunks (default tone: {default_emotion}).", flush=True)
+          # Balanced contiguous slice for this shard
+          total = len(plan)
+          start = (total * shard_idx) // num_shards
+          end = (total * (shard_idx + 1)) // num_shards
+          my_items = plan[start:end]
+
+          os.makedirs("work", exist_ok=True)
+          out_wav = f"shard_{shard_idx}.wav"
+
+          if not my_items:
+              print(f"Shard {shard_idx}: no items assigned, writing tiny silence.", flush=True)
+              make_silence(out_wav, 0.05, sr=24000)
+              raise SystemExit(0)
+
+          print(f"Shard {shard_idx}: loading Qwen3-TTS-12Hz-1.7B-CustomVoice on CPU...", flush=True)
+          model = Qwen3TTSModel.from_pretrained(
+              "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+              device_map="cpu",
+              dtype=torch.float32,
+          )
+
+          # Verify speaker name safely
+          try:
+              supported = model.get_supported_speakers()
+              if supported and speaker not in supported:
+                  print(f"Speaker '{speaker}' not in {supported}, falling back to '{supported[0]}'", flush=True)
+                  speaker = supported[0]
+          except Exception:
+              pass
 
           wav_files = []
-          idx = 0
+          text_total = sum(1 for item in my_items if item[0] == "text")
           done = 0
 
-          for kind, val, emo in plan:
+          for i, (kind, val, emo) in enumerate(my_items):
               if kind in ("pause", "para_pause"):
-                  sil = f"work/seg_{idx:04d}_{kind}.wav"
-                  make_silence(sil, val, sr=sr)
+                  sil = f"work/seg_{i:04d}_{kind}.wav"
+                  make_silence(sil, val, sr=24000)
                   wav_files.append(sil)
-                  idx += 1
                   continue
 
               done += 1
-              cfg = EMOTIONS[emo]
-              print(f"[{done}/{text_total}] [{emo.upper()}] {val}", flush=True)
-
-              gen_kwargs = {
-                  "exaggeration": cfg["exag"],
-                  "cfg_weight": cfg["cfg"],
-                  "temperature": cfg["temp"],
-              }
-              if ref_voice:
-                  gen_kwargs["audio_prompt_path"] = ref_voice
+              instruct = EMOTION_INSTRUCTS[emo]
+              print(f"[Shard {shard_idx}] [{done}/{text_total}] [{emo.upper()}] {val}", flush=True)
 
               with torch.no_grad():
-                  wav = model.generate(val, **gen_kwargs)
+                  wavs, sr = model.generate_custom_voice(
+                      text=val,
+                      language="English",
+                      speaker=speaker,
+                      instruct=instruct,
+                  )
 
-              raw_wav = f"work/seg_{idx:04d}_raw.wav"
-              clean_wav = f"work/seg_{idx:04d}_clean.wav"
-              ta.save(raw_wav, wav.cpu(), sr)
-              del wav
+              raw_wav = f"work/seg_{i:04d}_raw.wav"
+              clean_wav = f"work/seg_{i:04d}_clean.wav"
+              sf.write(raw_wav, wavs[0], sr)
+              del wavs
               gc.collect()
 
-              filters = [
-                  "silenceremove=start_periods=1:start_silence=0.04:start_threshold=-42dB",
-                  "areverse",
-                  "silenceremove=start_periods=1:start_silence=0.06:start_threshold=-42dB",
-                  "areverse",
-              ]
-              if abs(cfg["speed"] - 1.0) > 0.01:
-                  filters.append(f"atempo={cfg['speed']}")
-              if cfg["fx"]:
-                  filters.append(cfg["fx"])
-
+              # Trim dead edges and normalize to 24kHz mono PCM for seamless stitching
               subprocess.run(
                   [
                       "ffmpeg", "-y", "-loglevel", "error", "-i", raw_wav,
-                      "-af", ",".join(filters),
-                      "-ar", str(sr), "-ac", "1", "-c:a", "pcm_s16le", clean_wav,
+                      "-af", "silenceremove=start_periods=1:start_silence=0.04:start_threshold=-42dB,areverse,silenceremove=start_periods=1:start_silence=0.06:start_threshold=-42dB,areverse",
+                      "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", clean_wav,
                   ],
                   check=True,
               )
 
-              # Fallback to raw if silenceremove stripped a very short line
               if os.path.getsize(clean_wav) < 2048:
-                  clean_wav = raw_wav
+                  subprocess.run(
+                      ["ffmpeg", "-y", "-loglevel", "error", "-i", raw_wav,
+                       "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", clean_wav],
+                      check=True,
+                  )
 
               wav_files.append(clean_wav)
 
-              gap = f"work/seg_{idx:04d}_gap.wav"
-              make_silence(gap, 0.11, sr=sr)
+              gap = f"work/seg_{i:04d}_gap.wav"
+              make_silence(gap, 0.11, sr=24000)
               wav_files.append(gap)
-              idx += 1
 
           with open("work/concat.txt", "w") as f:
               for w in wav_files:
-                  safe_path = os.path.abspath(w).replace("'", "'\\''")
-                  f.write(f"file '{safe_path}'\n")
+                  safe = os.path.abspath(w).replace("'", "'\\''")
+                  f.write(f"file '{safe}'\n")
 
-          master_filters = []
-          if abs(pitch_st) > 0.05:
-              factor = 2 ** (pitch_st / 12.0)
-              new_rate = int(round(sr * factor))
-              inv_tempo = 1.0 / factor
-              master_filters.append(f"asetrate={new_rate},aresample={sr},atempo={inv_tempo:.4f}")
-
-          master_filters += [
-              "highpass=f=85",
-              "equalizer=f=3200:t=q:w=1.2:g=2.8",
-              "equalizer=f=10000:t=q:w=1.0:g=2.2",
-              "acompressor=threshold=-18dB:ratio=3:attack=5:release=60",
-              "loudnorm=I=-14:TP=-1.0:LRA=9",
-          ]
-
-          out_mp3 = f"{ep_slug}.mp3"
           subprocess.run(
               [
                   "ffmpeg", "-y", "-loglevel", "error",
                   "-f", "concat", "-safe", "0", "-i", "work/concat.txt",
-                  "-af", ",".join(master_filters),
-                  "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "256k", out_mp3,
+                  "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", out_wav,
               ],
               check=True,
           )
-
-          with open(os.environ["GITHUB_OUTPUT"], "a") as gh_out:
-              gh_out.write(f"mp3_file={out_mp3}\n")
-              gh_out.write(f"ep_slug={ep_slug}\n")
-
-          print(f"\nMastered studio voiceover ready: {out_mp3}", flush=True)
+          print(f"Shard {shard_idx} finished -> {out_wav}", flush=True)
           EOF
 
-      - name: Upload Voiceover MP3
+      - name: Upload shard audio
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.tts.outputs.ep_slug }}-voiceover
-          path: ${{ steps.tts.outputs.mp3_file }}
+          name: shard-${{ matrix.shard }}
+          path: shard_${{ matrix.shard }}.wav
+          retention-days: 1
+
+  merge:
+    needs: generate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Download all 8 shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          merge-multiple: true
+          path: shards
+
+      - name: Stitch & master final MP3
+        id: master
+        env:
+          EPISODE_NAME: ${{ inputs.episode_name }}
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          fi
+
+          EP_SLUG=$(echo "$EPISODE_NAME" | sed -E 's/[^a-zA-Z0-9._-]+/-/g; s/^-+|-+$//g')
+          EP_SLUG=${EP_SLUG:-voiceover}
+          OUT_MP3="${EP_SLUG}.mp3"
+
+          rm -f concat_all.txt
+          for i in 0 1 2 3 4 5 6 7; do
+            echo "file '$(pwd)/shards/shard_${i}.wav'" >> concat_all.txt
+          done
+
+          ffmpeg -y -loglevel error \
+            -f concat -safe 0 -i concat_all.txt \
+            -af "highpass=f=85,equalizer=f=3200:t=q:w=1.2:g=2.5,equalizer=f=10000:t=q:w=1.0:g=2.0,acompressor=threshold=-18dB:ratio=3:attack=5:release=60,loudnorm=I=-14:TP=-1.0:LRA=9" \
+            -ar 44100 -c:a libmp3lame -b:a 256k "$OUT_MP3"
+
+          echo "mp3_file=$OUT_MP3" >> "$GITHUB_OUTPUT"
+          echo "ep_slug=$EP_SLUG" >> "$GITHUB_OUTPUT"
+          echo "Mastered voiceover ready: $OUT_MP3"
+
+      - name: Upload final voiceover MP3
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.master.outputs.ep_slug }}-voiceover
+          path: ${{ steps.master.outputs.mp3_file }}
           retention-days: 7
