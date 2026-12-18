@@ -33,7 +33,7 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   generate-voiceover:
@@ -258,9 +258,13 @@ jobs:
           print(f"\nMastered voiceover ready: {out_mp3}", flush=True)
           EOF
 
-      - name: Upload Voiceover MP3
-        uses: actions/upload-artifact@v4
-        with:
-          name: voiceover-${{ github.run_number }}
-          path: ${{ steps.tts.outputs.mp3_file }}
-          retention-days: 7
+      - name: Publish Voiceover to Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MP3_FILE: ${{ steps.tts.outputs.mp3_file }}
+        run: |
+          TAG="voiceover-${{ github.run_number }}"
+          gh release create "$TAG" "$MP3_FILE" \
+            --repo "${{ github.repository }}" \
+            --title "$TAG" \
+            --notes "Auto-generated Qwen3-TTS voiceover"
